@@ -1,0 +1,165 @@
+name: AstraEye Android Emulator Test
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  android-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free up disk space for Android 15 image
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+
+      - name: Prepare AstraEye test script
+        run: |
+          cat << 'EOF' > /tmp/run_astra_eye.sh
+          #!/usr/bin/env bash
+          set -euo pipefail
+
+          export LANG=C.UTF-8
+          export PYTHONUTF8=1
+
+          RESULTS_DIR="${GITHUB_WORKSPACE}/results"
+          mkdir -p "$RESULTS_DIR"
+          LOG_FILE="$RESULTS_DIR/astra_eye_output.txt"
+          : > "$LOG_FILE"
+
+          log() {
+            echo "$@" | tee -a "$LOG_FILE"
+          }
+
+          SERIAL="$(adb devices | awk '/^emulator-[0-9]+[[:space:]]+device$/{print $1; exit}')"
+          if [ -z "$SERIAL" ]; then
+            adb devices | tee -a "$LOG_FILE"
+            log "ERROR: emulator not found"
+            exit 1
+          fi
+          export ANDROID_SERIAL="$SERIAL"
+          log "Using ANDROID_SERIAL=$ANDROID_SERIAL"
+          log "adb: $(command -v adb)"
+
+          save_debug() {
+            adb -s "$ANDROID_SERIAL" exec-out screencap -p > "$RESULTS_DIR/screen.png" 2>/dev/null || true
+            adb -s "$ANDROID_SERIAL" exec-out 'uiautomator dump /data/local/tmp/dbg.xml >/dev/null 2>&1 && cat /data/local/tmp/dbg.xml; rm -f /data/local/tmp/dbg.xml' > "$RESULTS_DIR/ui_dump.xml" 2>/dev/null || true
+            adb -s "$ANDROID_SERIAL" logcat -d > "$RESULTS_DIR/logcat.txt" 2>/dev/null || true
+          }
+          trap save_debug EXIT
+
+          # Знаходимо eye.py (у корені, підпапці або всередині архіву)
+          EYE_FILE="$(find "$GITHUB_WORKSPACE" -maxdepth 4 -type f -name 'eye.py' | head -n 1 || true)"
+          if [ -z "$EYE_FILE" ]; then
+            ARCHIVE="$(find "$GITHUB_WORKSPACE" -maxdepth 2 -type f \( -name '*.zip' -o -name '*.tar.gz' -o -name '*.tgz' \) | head -n 1 || true)"
+            if [ -n "$ARCHIVE" ]; then
+              UNPACK_DIR="${RUNNER_TEMP:-/tmp}/astra_unpack"
+              rm -rf "$UNPACK_DIR"
+              mkdir -p "$UNPACK_DIR"
+              log "Unpacking archive: $ARCHIVE"
+              case "$ARCHIVE" in
+                *.zip) unzip -q "$ARCHIVE" -d "$UNPACK_DIR" ;;
+                *.tar.gz|*.tgz) tar -xzf "$ARCHIVE" -C "$UNPACK_DIR" ;;
+              esac
+              EYE_FILE="$(find "$UNPACK_DIR" -maxdepth 4 -type f -name 'eye.py' | head -n 1 || true)"
+            fi
+          fi
+
+          if [ -z "$EYE_FILE" ]; then
+            log "ERROR: eye.py not found. Repo contents:"
+            find "$GITHUB_WORKSPACE" -maxdepth 3 | tee -a "$LOG_FILE"
+            exit 1
+          fi
+
+          APP_DIR="$(dirname "$EYE_FILE")"
+          cd "$APP_DIR"
+          log "APP_DIR=$APP_DIR"
+          log "Python: $(python3 --version)"
+
+          log "=== 1. selftest ==="
+          python3 -B -X utf8 eye.py selftest | tee -a "$LOG_FILE"
+
+          APK="$(find "$APP_DIR" -maxdepth 3 -type f -name '*.apk' | head -n 1 || true)"
+          if [ -z "$APK" ]; then
+            log "ERROR: no .apk found in $APP_DIR (expected ua.astra.localsmoke APK)"
+            find "$APP_DIR" -maxdepth 3 | tee -a "$LOG_FILE"
+            exit 1
+          fi
+          log "Found APK: $APK"
+
+          log "=== 2. Install & launch ua.astra.localsmoke ==="
+          adb -s "$ANDROID_SERIAL" shell wm dismiss-keyguard >/dev/null 2>&1 || true
+          adb -s "$ANDROID_SERIAL" shell input keyevent 82 >/dev/null 2>&1 || true
+          adb -s "$ANDROID_SERIAL" install -r "$APK" | tee -a "$LOG_FILE"
+          adb -s "$ANDROID_SERIAL" logcat -c
+          adb -s "$ANDROID_SERIAL" shell am force-stop ua.astra.localsmoke
+          adb -s "$ANDROID_SERIAL" shell monkey -p ua.astra.localsmoke -c android.intent.category.LAUNCHER 1 | tee -a "$LOG_FILE"
+          sleep 5
+          adb -s "$ANDROID_SERIAL" exec-out screencap -p > "$RESULTS_DIR/screen_before.png" 2>/dev/null || true
+
+          log "=== 3. AstraEye off / closed / open ==="
+          python3 -B -X utf8 eye.py off | tee -a "$LOG_FILE"
+          CLOSED_OUT="$(python3 -B -X utf8 eye.py closed)"
+          log "$CLOSED_OUT"
+          python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d.get("status")=="closed_ok", d' "$CLOSED_OUT"
+          python3 -B -X utf8 eye.py open 10 | tee -a "$LOG_FILE"
+
+          log "=== 4. start & probe ==="
+          python3 -B -X utf8 eye.py start --package ua.astra.localsmoke | tee -a "$LOG_FILE"
+          python3 -B -X utf8 eye.py probe --package ua.astra.localsmoke --ids | tee -a "$LOG_FILE"
+
+          log "=== 5. validate & preview ==="
+          PLAN="demo/tap.json"
+          python3 -B -X utf8 eye.py validate "$PLAN" | tee -a "$LOG_FILE"
+          if PREVIEW_OUT="$(python3 -B -X utf8 eye.py run "$PLAN" 2>&1)"; then
+            log "Preview ($PLAN): $PREVIEW_OUT"
+          else
+            log "Preview ($PLAN) failed: $PREVIEW_OUT"
+            if [[ "$PREVIEW_OUT" == *'"reason":"not_found"'* ]] && [ -f "demo/tap-caps.json" ]; then
+              PLAN="demo/tap-caps.json"
+              python3 -B -X utf8 eye.py validate "$PLAN" | tee -a "$LOG_FILE"
+              PREVIEW_OUT="$(python3 -B -X utf8 eye.py run "$PLAN")"
+              log "Preview ($PLAN): $PREVIEW_OUT"
+            else
+              exit 1
+            fi
+          fi
+
+          log "=== 6. apply tap (+1) ==="
+          APPLY_OUT="$(python3 -B -X utf8 eye.py run "$PLAN" --apply)"
+          log "Apply ($PLAN): $APPLY_OUT"
+          python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d.get("status")=="done" and d.get("verified")==1, d' "$APPLY_OUT"
+
+          log "=== 7. off ==="
+          python3 -B -X utf8 eye.py off | tee -a "$LOG_FILE"
+          log "ALL CHECKS PASSED"
+          EOF
+          chmod +x /tmp/run_astra_eye.sh
+
+      - name: Boot Android 15 (API 35) Emulator and Run AstraEye
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          emulator-port: 5554
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -no-snapshot-save
+          script: bash /tmp/run_astra_eye.sh
+
+      - name: Save screenshots, XML and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-results
+          path: results/
+          if-no-files-found: ignore
